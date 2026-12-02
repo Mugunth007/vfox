@@ -9,6 +9,7 @@ import (
 	"github.com/version-fox/vfox/internal/config"
 	"github.com/version-fox/vfox/internal/env"
 	"github.com/version-fox/vfox/internal/pathmeta"
+	"github.com/version-fox/vfox/internal/plugin"
 )
 
 func TestSdk_CreateSymlinksForScope(t *testing.T) {
@@ -563,6 +564,60 @@ func TestNewSdk_FallsBackToLegacyInstallPath(t *testing.T) {
 
 	if got := source.Metadata().SdkInstalledPath; got != legacyInstallPath {
 		t.Fatalf("SdkInstalledPath = %q, want %q", got, legacyInstallPath)
+	}
+}
+
+func TestSdk_AliasUsesOwnSymlinkAndEnvKeys(t *testing.T) {
+	primary := newTestSDK(t, (&testPlugin{}).withCommand(t, "tool"))
+	mustInstall(t, primary, "1.0.0")
+
+	// Share the same PathMeta so both primary ("test-sdk") and its alias ("test-sdk-dev")
+	// write into the same scope link directories, reproducing issue #873.
+	aliasRoot := filepath.Dir(primary.InstallPath)
+	alias := &impl{
+		Name:        "test-sdk-dev",
+		InstallPath: filepath.Join(aliasRoot, "test-sdk-dev"),
+		envContext:  primary.envContext,
+		plugin: &plugin.Wrapper{
+			Metadata: &plugin.Metadata{Name: "test-sdk", Version: "0.0.1"},
+			Plugin:   (&testPlugin{}).withCommand(t, "tool"),
+		},
+	}
+	mustInstall(t, alias, "2.0.0")
+
+	if err := primary.CreateSymlinksForScope("1.0.0", env.Global); err != nil {
+		t.Fatalf("primary.CreateSymlinksForScope failed: %v", err)
+	}
+	if err := alias.CreateSymlinksForScope("2.0.0", env.Global); err != nil {
+		t.Fatalf("alias.CreateSymlinksForScope failed: %v", err)
+	}
+
+	globalDir := primary.envContext.GetLinkDirPathByScope(env.Global)
+	primaryLink := filepath.Join(globalDir, "test-sdk")
+	aliasLink := filepath.Join(globalDir, "test-sdk-dev")
+
+	gotPrimaryTarget, err := env.ReadDirSymlink(primaryLink)
+	if err != nil {
+		t.Fatalf("ReadDirSymlink(%q) failed: %v", primaryLink, err)
+	}
+	gotAliasTarget, err := env.ReadDirSymlink(aliasLink)
+	if err != nil {
+		t.Fatalf("ReadDirSymlink(%q) failed: %v", aliasLink, err)
+	}
+	if want := primary.mainRuntimePath("1.0.0"); gotPrimaryTarget != want {
+		t.Errorf("primary symlink target = %q, want %q", gotPrimaryTarget, want)
+	}
+	if want := alias.mainRuntimePath("2.0.0"); gotAliasTarget != want {
+		t.Errorf("alias symlink target = %q, want %q", gotAliasTarget, want)
+	}
+
+	aliasEnvs, err := alias.EnvKeysForScope("2.0.0", env.Global)
+	if err != nil {
+		t.Fatalf("alias.EnvKeysForScope failed: %v", err)
+	}
+	wantBin := filepath.Join(aliasLink, "bin")
+	if !strings.Contains(aliasEnvs.Paths.String(), wantBin) {
+		t.Errorf("alias PATH = %q, want it to contain %q", aliasEnvs.Paths.String(), wantBin)
 	}
 }
 

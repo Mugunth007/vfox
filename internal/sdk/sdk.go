@@ -1895,7 +1895,7 @@ func (b *impl) restoreLinks(links map[string]string, scope env.UseScope) error {
 		if had == has && was == is {
 			continue
 		}
-		mine := name == b.sdkName() || had && isInside(b.InstallPath, was) || has && isInside(b.InstallPath, is)
+		mine := name == b.linkName() || name == b.sdkName() || had && isInside(b.InstallPath, was) || has && isInside(b.InstallPath, is)
 		if !mine {
 			continue
 		}
@@ -2125,18 +2125,58 @@ func (b *impl) Close() {
 	b.plugin.Close()
 }
 
+// linkName returns the directory name used for this SDK's main symlink under a scope link dir.
+// Using b.Name keeps an aliased plugin's link separate from the unaliased plugin and other aliases.
+func (b *impl) linkName() string {
+	if b.Name != "" {
+		return b.Name
+	}
+	return b.sdkName()
+}
+
+// additionLinkName returns the symlink directory name for an addition runtime under a scope link dir.
+func (b *impl) additionLinkName(additionName string) string {
+	if b.Name != "" && b.Name != b.sdkName() {
+		return b.Name + "-" + additionName
+	}
+	return additionName
+}
+
+// symlinkPackage returns a copy of runtimePackage with each runtime's Path pointing into linkDir
+// under the link name for this SDK (or alias), while preserving runtime Name values for plugin hooks.
+func (b *impl) symlinkPackage(runtimePackage *RuntimePackage, linkDir string) *RuntimePackage {
+	mainRuntime := &Runtime{
+		Name:    runtimePackage.Runtime.Name,
+		Version: runtimePackage.Runtime.Version,
+		Path:    filepath.Join(linkDir, b.linkName()),
+	}
+	additions := make([]*Runtime, 0, len(runtimePackage.Additions))
+	for _, addition := range runtimePackage.Additions {
+		additions = append(additions, &Runtime{
+			Name:    addition.Name,
+			Version: addition.Version,
+			Path:    filepath.Join(linkDir, b.additionLinkName(addition.Name)),
+		})
+	}
+	return &RuntimePackage{
+		Runtime:     mainRuntime,
+		PackagePath: linkDir,
+		Additions:   additions,
+	}
+}
+
 // createSymlinksForScope creates symlinks in the appropriate SDK directory for the scope
 func (b *impl) createSymlinksForScope(runtimePackage *RuntimePackage, scope env.UseScope) error {
 
 	// Determine target SDK directory based on scope
 	sdkDir := b.envContext.GetLinkDirPathByScope(scope)
 	// Create symlinks for main runtime
-	if err := b.createDirSymlinks(runtimePackage.Runtime, sdkDir); err != nil {
+	if err := b.createDirSymlinksAt(runtimePackage.Runtime.Path, filepath.Join(sdkDir, b.linkName())); err != nil {
 		return err
 	}
 	// Create symlinks for all additions
 	for _, addition := range runtimePackage.Additions {
-		if err := b.createDirSymlinks(addition, sdkDir); err != nil {
+		if err := b.createDirSymlinksAt(addition.Path, filepath.Join(sdkDir, b.additionLinkName(addition.Name))); err != nil {
 			// Log but continue with other additions
 			logger.Debugf("Failed to create symlink for addition %s: %v", addition.Name, err)
 		}
@@ -2165,7 +2205,7 @@ func (b *impl) EnvKeysForScope(version Version, scope env.UseScope) (*env.Envs, 
 	// 2. Get the symlink directory for this scope
 	linkDir := b.envContext.GetLinkDirPathByScope(scope)
 	// 3. Return env keys with paths pointing to symlinks
-	symlinkPackage := runtimePackage.ReplacePath(linkDir)
+	symlinkPackage := b.symlinkPackage(runtimePackage, linkDir)
 	return b.EnvKeys(symlinkPackage)
 }
 
@@ -2205,9 +2245,10 @@ func (b *impl) removeLinksInto(dir string, scope env.UseScope) error {
 // createDirSymlinks creates symlinks for runtime in the given paths
 // Checks if symlink already exists and points to the correct target before creating
 func (b *impl) createDirSymlinks(runtime *Runtime, targetDir string) error {
-	// Full path to the symlink
-	linkPath := filepath.Join(targetDir, runtime.Name)
+	return b.createDirSymlinksAt(runtime.Path, filepath.Join(targetDir, runtime.Name))
+}
 
+func (b *impl) createDirSymlinksAt(targetPath, linkPath string) error {
 	// Check if symlink already exists and points to the correct target
 	if env.IsDirSymlink(linkPath) {
 		currentTarget, err := env.ReadDirSymlink(linkPath)
@@ -2215,7 +2256,7 @@ func (b *impl) createDirSymlinks(runtime *Runtime, targetDir string) error {
 			// Normalize paths for comparison (handles path separators, etc.)
 			// Convert both paths to absolute paths for accurate comparison
 			currentTargetAbs, err1 := filepath.Abs(currentTarget)
-			expectedTargetAbs, err2 := filepath.Abs(runtime.Path)
+			expectedTargetAbs, err2 := filepath.Abs(targetPath)
 
 			if err1 == nil && err2 == nil && currentTargetAbs == expectedTargetAbs {
 				// Symlink already exists and points to the correct target, skip creation
@@ -2224,17 +2265,18 @@ func (b *impl) createDirSymlinks(runtime *Runtime, targetDir string) error {
 			}
 			// Symlink exists but points to wrong target or path resolution failed, need to recreate
 			logger.Debugf("Symlink exists but points to wrong target, recreating: %s (current: %s, expected: %s) \n",
-				linkPath, currentTarget, runtime.Path)
+				linkPath, currentTarget, targetPath)
 		}
 	}
 
 	// Ensure parent directory exists
+	targetDir := filepath.Dir(linkPath)
 	if err := os.MkdirAll(targetDir, pathmeta.ReadWriteAuth); err != nil {
 		return fmt.Errorf("failed to create SDK directory %s, err:%w", targetDir, err)
 	}
 
 	// Create the symlink (env.CreateDirSymlink will handle removing old symlink if needed)
-	return env.CreateDirSymlink(runtime.Path, linkPath)
+	return env.CreateDirSymlink(targetPath, linkPath)
 }
 
 func (b *impl) GetRuntimePackage(version Version) (*RuntimePackage, error) {
@@ -2503,7 +2545,7 @@ func (b *impl) PrepareUnuse(scopes ...env.UseScope) (*PreparedUnuse, error) {
 			}
 			sdkDir := b.envContext.GetLinkDirPathByScope(scope)
 			if pkg, err := b.GetRuntimePackage(Version(toolCfg.Version)); err == nil {
-				entry.symlinkPkg = pkg.ReplacePath(sdkDir)
+				entry.symlinkPkg = b.symlinkPackage(pkg, sdkDir)
 			} else {
 				entry.symlinkErr = err
 			}
